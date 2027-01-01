@@ -108,6 +108,8 @@ _token_cache = {}
 
 # negative cache: region -> (retry_after_ts, consecutive_failures)
 _token_failures = {}
+_last_auth_error = {}
+_last_lookup_error = {}
 AUTH_COOLDOWN_BASE = 60
 AUTH_COOLDOWN_MAX = 600
 
@@ -419,14 +421,17 @@ async def generate_token_direct(region):
 
     creds, err = await oauth_guest(cred['uid'], cred['password'])
     if err:
+        _last_auth_error[region] = f"OAuth: {err}"
         print(f"❌ OAuth error ({region}): {err}")
         return None
     open_id, access_token = creds
 
     ml, err = await major_login_full(open_id, access_token)
     if err:
+        _last_auth_error[region] = f"MajorLogin: {err}"
         print(f"❌ MajorLogin error ({region}): {err}")
         return None
+    _last_auth_error.pop(region, None)
 
     return {
         'token':      f"Bearer {ml['token']}",
@@ -496,6 +501,9 @@ async def GetAccountInformation(uid, region):
                                      content=data_enc, headers=headers)
 
         if resp.status_code != 200:
+            _last_lookup_error[region] = (
+                f"GetPlayerPersonalShow HTTP {resp.status_code}: {resp.content[:120]!r}"
+            )
             return None
 
         account_info = AccountPersonalShow_pb2.AccountPersonalShowInfo()
@@ -509,8 +517,10 @@ async def GetAccountInformation(uid, region):
             result["ban_status"] = "❓ UNKNOWN"
 
         result["region"] = actual_region
+        _last_lookup_error.pop(region, None)
         return result
     except Exception as e:
+        _last_lookup_error[region] = f"{type(e).__name__}: {e}"
         print(f"❌ GetAccountInformation error ({region}): {e}")
         return None
 
@@ -656,7 +666,27 @@ def get_full_info():
         account_data = None
 
     if not account_data:
-        return _jsonify({"error": "Player not found"}, 404)
+        now = time.time()
+        valid_regions = [r for r in REGION_PRIORITY if has_valid_credentials(r)]
+        diagnostics = {}
+        for r in valid_regions:
+            fail = _token_failures.get(r)
+            diagnostics[r] = {
+                "has_token": r in _token_cache,
+                "cooldown_remaining": max(0, int(fail[0] - now)) if fail else 0,
+                "last_auth_error": _last_auth_error.get(r),
+                "last_lookup_error": _last_lookup_error.get(r),
+            }
+        auth_broken = valid_regions and all(
+            (not d["has_token"]) and (d["last_auth_error"] or d["cooldown_remaining"] > 0)
+            for d in diagnostics.values()
+        )
+        if auth_broken:
+            return _jsonify({
+                "error": "Login to game server failed (auth/rate limit). Try again shortly.",
+                "diagnostics": diagnostics,
+            }, 503)
+        return _jsonify({"error": "Player not found", "diagnostics": diagnostics}, 404)
 
     used_region = account_data.get("region", "Unknown")
 
@@ -885,11 +915,26 @@ def home():
 
 @app.route('/status')
 def token_status():
+    now = time.time()
     status = {}
     for region, info in _token_cache.items():
-        expires_in = info['expires_at'] - time.time()
+        expires_in = info['expires_at'] - now
         status[region] = {"has_token": True, "expires_in": f"{expires_in/3600:.1f} hours"}
-    return _jsonify({"total_tokens": len(_token_cache), "tokens": status})
+    failures = {}
+    for region, (retry_after, count) in _token_failures.items():
+        failures[region] = {
+            "cooldown_remaining": max(0, int(retry_after - now)),
+            "consecutive_failures": count,
+            "last_auth_error": _last_auth_error.get(region),
+        }
+    return _jsonify({
+        "total_tokens": len(_token_cache),
+        "tokens": status,
+        "failures": failures,
+        "last_auth_errors": _last_auth_error,
+        "last_lookup_errors": _last_lookup_error,
+        "valid_credential_regions": [r for r in REGION_PRIORITY if has_valid_credentials(r)],
+    })
 
 
 # ===========================================================
