@@ -106,6 +106,21 @@ REGION_PRIORITY = ["BD", "IND", "BR"]
 # in-memory token cache (per serverless warm container)
 _token_cache = {}
 
+# negative cache: region -> (retry_after_ts, consecutive_failures)
+_token_failures = {}
+AUTH_COOLDOWN_BASE = 60
+AUTH_COOLDOWN_MAX = 600
+
+
+def has_valid_credentials(region):
+    """Ignore placeholder credentials (e.g. BD-UID / BD-PASS)."""
+    cred = ACCOUNT_CREDENTIALS.get(region)
+    if not cred:
+        return False
+    uid = str(cred.get("uid", "")).strip()
+    password = str(cred.get("password", "")).strip()
+    return uid.isdigit() and bool(password) and "PASS" not in password.upper()
+
 # ===========================================================
 # AES HELPERS
 # ===========================================================
@@ -253,31 +268,52 @@ OAUTH_PAYLOAD_TEMPLATE = {
 }
 
 
+OAUTH_RETRY_DELAYS = (2.0, 4.0)
+
+
 async def oauth_guest(uid, password):
     payload = OAUTH_PAYLOAD_TEMPLATE.copy()
     payload["uid"] = uid
     payload["password"] = password
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.post(
-                "https://100067.connect.garena.com/oauth/guest/token/grant",
-                data=payload, headers=OAUTH_HEADERS
-            )
-    except Exception as e:
-        return None, f"OAuth request error: {e}"
 
-    if r.status_code != 200:
+    last_error = "OAuth request failed"
+    for attempt in range(len(OAUTH_RETRY_DELAYS) + 1):
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                r = await client.post(
+                    "https://100067.connect.garena.com/oauth/guest/token/grant",
+                    data=payload, headers=OAUTH_HEADERS
+                )
+        except Exception as e:
+            last_error = f"OAuth request error: {e}"
+            if attempt < len(OAUTH_RETRY_DELAYS):
+                await asyncio.sleep(OAUTH_RETRY_DELAYS[attempt])
+                continue
+            return None, last_error
+
+        if r.status_code == 200:
+            try:
+                j = r.json()
+            except ValueError:
+                return None, "OAuth invalid JSON"
+            open_id = j.get("open_id")
+            access_token = j.get("access_token")
+            if not open_id or not access_token:
+                return None, f"OAuth missing fields: keys={list(j.keys())}"
+            return (open_id, access_token), None
+
+        if r.status_code == 429:
+            # Garena rate limit: retry a couple of times with backoff
+            last_error = f"OAuth HTTP 429: {r.text[:200]}"
+            if attempt < len(OAUTH_RETRY_DELAYS):
+                await asyncio.sleep(OAUTH_RETRY_DELAYS[attempt])
+                continue
+            return None, last_error
+
+        # Non-retryable (e.g. 400 invalid params/credentials)
         return None, f"OAuth HTTP {r.status_code}: {r.text[:200]}"
-    try:
-        j = r.json()
-    except ValueError:
-        return None, "OAuth invalid JSON"
 
-    open_id = j.get("open_id")
-    access_token = j.get("access_token")
-    if not open_id or not access_token:
-        return None, f"OAuth missing fields: keys={list(j.keys())}"
-    return (open_id, access_token), None
+    return None, last_error
 
 
 # ===========================================================
@@ -377,9 +413,9 @@ def decode_jwt(token):
 # TOKEN MANAGER (cache)
 # ===========================================================
 async def generate_token_direct(region):
-    cred = ACCOUNT_CREDENTIALS.get(region)
-    if not cred:
+    if not has_valid_credentials(region):
         return None
+    cred = ACCOUNT_CREDENTIALS[region]
 
     creds, err = await oauth_guest(cred['uid'], cred['password'])
     if err:
@@ -401,13 +437,28 @@ async def generate_token_direct(region):
 
 
 async def get_token(region):
+    if not has_valid_credentials(region):
+        return None
+
     cached = _token_cache.get(region)
     if cached and cached.get('expires_at', 0) > time.time():
         return cached
+
+    # Respect cooldown after a failed login (prevents hammering OAuth on every request)
+    failure = _token_failures.get(region)
+    if failure and failure[0] > time.time():
+        return None
+
     token_info = await generate_token_direct(region)
     if token_info:
         _token_cache[region] = token_info
+        _token_failures.pop(region, None)
         return token_info
+
+    prev = failure[1] if failure else 0
+    cooldown = min(AUTH_COOLDOWN_MAX, AUTH_COOLDOWN_BASE * (2 ** prev))
+    _token_failures[region] = (time.time() + cooldown, prev + 1)
+    print(f"[!] {region} login failed, cooling down for {cooldown}s")
     return None
 
 
