@@ -86,8 +86,8 @@ ACCOUNT_CREDENTIALS = {
         "password": "BD-PASS",
     },
     "IND": {
-        "uid": "8642658816",
-        "password": "84EB54059BC9DA39A538B7486AB57A74A44BFF4C479106CE7EADAC3BD8818F5B",
+        "uid": "8642660914",
+        "password": "996647998048AACBCCEF0EC4111F68E025DB4850809EC1B3364620194049E5C7",
     },
     "BR": {
         "uid": "BR-UID",
